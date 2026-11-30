@@ -19,7 +19,7 @@ use eframe::egui;
 
 use crate::theme;
 
-const URL: &str = "https://feedback.leatham.net/v1/feedback";
+const URL: &str = "https://feedback.highbough.org/v1/feedback";
 const APP: &str = "startup-monitor";
 const MAX_CHARS: usize = 2000;
 
