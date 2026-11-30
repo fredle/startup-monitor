@@ -109,23 +109,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload installer to blob storage
+      - name: Upload installer to R2 (download mirror)
         shell: pwsh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # R2 does not support the newer default checksum headers.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           # The Store's Package URL validation rejects GitHub Release asset
-          # URLs (they 302 to a signed CDN URL); blob storage serves directly.
+          # URLs (they 302 to a signed CDN URL); R2 behind its custom domain
+          # serves the file directly, and has no egress charge (the Azure
+          # blob mirror this replaced did).
           $version = $env:GITHUB_REF_NAME -replace '^v',''
           $setup = Get-ChildItem "Releases" -Filter "*Setup.exe" | Select-Object -First 1 -ExpandProperty FullName
           if (-not $setup) { throw "no *Setup.exe found under Releases\" }
-          az storage blob upload `
-            --account-name leathamdl `
-            --container-name startup-monitor `
-            --name "$version/StartupMonitorSetup.exe" `
-            --file "$setup" `
-            --auth-mode login `
-            --overwrite true
-          if ($LASTEXITCODE -ne 0) { throw "blob upload failed with exit code $LASTEXITCODE" }
-          "Package URL: https://leathamdl.blob.core.windows.net/startup-monitor/$version/StartupMonitorSetup.exe" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          aws s3 cp "$setup" "s3://${{ vars.R2_BUCKET }}/startup-monitor/$version/StartupMonitorSetup.exe" `
+            --endpoint-url "https://${{ vars.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com" `
+            --content-type application/x-msdownload
+          if ($LASTEXITCODE -ne 0) { throw "R2 upload failed with exit code $LASTEXITCODE" }
+          "Package URL: ${{ vars.DL_BASE_URL }}/startup-monitor/$version/StartupMonitorSetup.exe" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       # Skipped until `factory store <slug> <product-guid>` sets
       # STORE_PRODUCT_ID - i.e. until the first Store submission has been
@@ -148,7 +153,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "msstore reconfigure failed with exit code $LASTEXITCODE" }
 
           $version = $env:GITHUB_REF_NAME -replace '^v',''
-          $url = "https://leathamdl.blob.core.windows.net/startup-monitor/$version/StartupMonitorSetup.exe"
+          $url = "${{ vars.DL_BASE_URL }}/startup-monitor/$version/StartupMonitorSetup.exe"
 
           $raw = msstore submission get $env:STORE_PRODUCT_ID 2>store-get.err
           if ($LASTEXITCODE -ne 0) {
