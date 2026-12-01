@@ -34,6 +34,7 @@ use windows::core::{PCWSTR, w};
 use eframe::egui;
 
 use crate::history;
+use crate::i18n::{fill, t};
 use crate::monitor::{Handle, Request};
 use crate::theme::{self, Palette, Tone};
 
@@ -307,6 +308,7 @@ struct OverlayView {
     yours: (usize, usize),
     system: (usize, usize),
     pause: Option<crate::pause::PauseView>,
+    holding: Option<String>,
 }
 
 impl OverlayView {
@@ -320,6 +322,7 @@ impl OverlayView {
             yours,
             system,
             pause: s.pause.clone(),
+            holding: s.holding.clone(),
         }
     }
 }
@@ -517,9 +520,9 @@ fn draw(g: &mut Painter, handle: &Handle, width_px: i32) -> Vec<(RECT, Hit)> {
     // Header: state, clock, and the two window buttons.
     let y = 12;
     if s.done {
-        g.pill(PAD, y, "Ready", p.success, p.success_soft);
+        g.pill(PAD, y, t().ready, p.success, p.success_soft);
     } else {
-        let pw = g.pill(PAD, y, "Starting up", p.accent_text, p.accent_soft);
+        let pw = g.pill(PAD, y, t().starting_up, p.accent_text, p.accent_soft);
         g.text(&crate::app::fmt_clock(s.metrics.elapsed_ms), g.rect(PAD + pw + 8, y, 60, 22), Font::Strong, p.text, false);
     }
     let close = g.rect(width - PAD - 22, y, 22, 22);
@@ -531,20 +534,20 @@ fn draw(g: &mut Painter, handle: &Handle, width_px: i32) -> Vec<(RECT, Hit)> {
 
     let mut y = 46;
     if s.done {
-        g.text(&format!("Usable after {}", history::fmt_secs(s.usable_ms)), g.rect(PAD, y, width - 2 * PAD, 26), Font::Title, p.text, false);
+        g.text(&format!("{} {}", t().usable_after, history::fmt_secs(s.usable_ms)), g.rect(PAD, y, width - 2 * PAD, 26), Font::Title, p.text, false);
         y += 28;
-        let (line, tone) = crate::app::comparison(s.usable_ms, &s.totals).unwrap_or(("First watched sign-in.".to_owned(), Tone::Neutral));
+        let (line, tone) = crate::app::comparison(s.usable_ms, &s.totals).unwrap_or((t().first_watched.to_owned(), Tone::Neutral));
         let colour = if tone == Tone::Neutral { p.muted } else { theme::tone_colors(p, tone).0 };
         g.text(&line, g.rect(PAD, y, width - 2 * PAD, 18), Font::Small, colour, false);
         y += 22;
-        let link = "See what took the time";
+        let link = t().see_what;
         let lw = (g.text_width(link, Font::Body) as f32 / g.s).ceil() as i32;
         let r = g.rect(PAD, y, lw + 2, 20);
         g.text(link, r, Font::Body, p.accent_text, false);
         hits.push((r, Hit::Cost));
     } else {
         // One bar for what runs as the user, one for what runs as Windows.
-        let rows = [("Your apps", s.yours), ("System", s.system)];
+        let rows = [(t().your_apps, s.yours), (t().system, s.system)];
         for (label, (done, total)) in rows {
             g.text(label, g.rect(PAD, y, 80, 20), Font::Strong, p.text, false);
             let bar_left = PAD + 80;
@@ -552,14 +555,22 @@ fn draw(g: &mut Painter, handle: &Handle, width_px: i32) -> Vec<(RECT, Hit)> {
             // Nothing of a kind to wait for: an empty track, not a full bar.
             let fraction = if total > 0 { done as f32 / total as f32 } else { 0.0 };
             g.bar(g.rect(bar_left, y + 7, bar_right - bar_left, 6), fraction, &p);
-            g.text(&format!("{done} of {total}"), g.rect(bar_right, y, width - PAD - bar_right, 20), Font::Small, p.muted, true);
+            g.text(&fill(t().of, &[("a", &done.to_string()), ("b", &total.to_string())]),g.rect(bar_right, y, width - PAD - bar_right, 20), Font::Small, p.muted, true);
             y += 22;
         }
         y += 2;
-        g.text(&crate::app::eta_text(s.metrics.eta_ms), g.rect(PAD, y, width - 2 * PAD, 18), Font::Small, p.muted, false);
+        g.text(&crate::app::eta_text(s.metrics.eta_ms, s.holding.as_deref()), g.rect(PAD, y, width - 2 * PAD, 18), Font::Small, p.muted, false);
         y += 18;
         let m = s.metrics;
-        let line = format!("CPU {:.0}%   Memory {:.0}%   Disk {}/s", m.cpu, m.mem, history::fmt_bytes(m.disk as u64));
+        let line = format!(
+            "{} {:.0}%   {} {:.0}%   {} {}/s",
+            t().cpu,
+            m.cpu,
+            t().memory,
+            m.mem,
+            t().disk,
+            history::fmt_bytes(m.disk as u64)
+        );
         g.text(&line, g.rect(PAD, y, width - 2 * PAD, 18), Font::Small, p.muted, false);
     }
 
@@ -568,21 +579,17 @@ fn draw(g: &mut Painter, handle: &Handle, width_px: i32) -> Vec<(RECT, Hit)> {
     match &s.pause {
         Some(pause) => {
             let left = pause.until_ms.saturating_sub(s.metrics.elapsed_ms).div_ceil(1000) * 1000;
-            let what = match pause.items.len() {
-                0 => "Pausing startup apps".to_owned(),
-                1 => "1 app paused".to_owned(),
-                n => format!("{n} apps paused"),
-            };
-            let r = g.button(width - PAD, y, "Resume now", &p, true);
+            let what = crate::app::paused_text(pause.items.len());
+            let r = g.button(width - PAD, y, t().resume_now, &p, true);
             hits.push((r, Hit::Resume));
             let text_w = ((r.left as f32 / g.s) as i32) - PAD - 8;
-            g.text(&format!("{what} · {} left", history::fmt_secs(left)), g.rect(PAD, y, text_w, 28), Font::Small, p.text, false);
+            g.text(&format!("{what} · {}", fill(t().time_left, &[("time", &history::fmt_secs(left))])), g.rect(PAD, y, text_w, 28), Font::Small, p.text, false);
         }
         None if !s.done => {
-            let r = g.button(PAD, y, "Pause the rest", &p, false);
+            let r = g.button(PAD, y, t().pause_rest, &p, false);
             hits.push((r, Hit::Pause));
             let x = (r.right as f32 / g.s) as i32 + 10;
-            g.text("Enough already? Get to work first.", g.rect(x, y, width - PAD - x, 28), Font::Small, p.muted, false);
+            g.text(t().enough, g.rect(x, y, width - PAD - x, 28), Font::Small, p.muted, false);
         }
         None => {}
     }

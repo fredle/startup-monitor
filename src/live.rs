@@ -44,6 +44,8 @@ pub struct Snapshot {
     pub finished: bool,
     pub note: Option<String>,
     pub pause: Option<PauseView>,
+    #[serde(default)]
+    pub holding: Option<String>,
 }
 
 impl Snapshot {
@@ -56,6 +58,7 @@ impl Snapshot {
             finished: s.finished,
             note: s.note.clone(),
             pause: s.pause.clone(),
+            holding: s.holding.clone(),
         }
     }
 }
@@ -192,6 +195,7 @@ fn apply(shared: &Mutex<Shared>, snap: Snapshot, last_note: &mut Option<String>)
     s.done = snap.done;
     s.finished = snap.finished;
     s.pause = snap.pause;
+    s.holding = snap.holding;
     if snap.note.is_some() && snap.note != *last_note {
         s.note = snap.note.clone();
         *last_note = snap.note;
@@ -227,6 +231,7 @@ pub fn attach(repaint: impl Fn() + Send + 'static) -> Option<Handle> {
             frames: 0,
             events: Vec::new(),
             pause: first.pause,
+            holding: first.holding,
         }));
         let (tx, rx) = channel();
         let _ = ready_tx.send(Some(Handle::new(shared.clone(), tx)));

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Align, Layout, Rect, RichText, Sense, pos2, vec2};
 
 use crate::history::{self, BootRecord, ItemRecord, Mode, Status};
+use crate::i18n::{self, Lang, fill, t};
 use crate::monitor::{self, Metrics};
 use crate::shots::Shots;
 use crate::startup::{Item, Kind, Source};
@@ -92,7 +93,15 @@ enum Tab {
     Cost,
 }
 
-const TABS: [(Tab, &str); 3] = [(Tab::Items, "Startup items"), (Tab::Timeline, "Timeline"), (Tab::Cost, "What it cost")];
+const TABS: [Tab; 3] = [Tab::Items, Tab::Timeline, Tab::Cost];
+
+fn tab_label(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Items => t().tab_items,
+        Tab::Timeline => t().tab_timeline,
+        Tab::Cost => t().tab_cost,
+    }
+}
 
 /// What the window shows this frame.
 #[derive(Clone)]
@@ -106,6 +115,8 @@ struct View {
     done: bool,
     /// The startup list has been read.
     listed: bool,
+    /// What "usable" is waiting for once everything has started.
+    holding: Option<String>,
 }
 
 enum Action {
@@ -155,7 +166,7 @@ impl App {
         };
         // The wide fonts are a big read: not while startup is being timed.
         let timing = live.as_ref().is_some_and(|h| !h.shared.lock().unwrap().done);
-        theme::install_fonts(ctx, !timing);
+        theme::install_fonts(ctx, !timing, i18n::current());
         // For checking both looks without changing Windows' setting.
         if let Some(theme) = crate::shots::theme_from_args(args) {
             ctx.set_theme(theme);
@@ -164,7 +175,11 @@ impl App {
         let mut app = Self {
             settings: crate::settings::load(),
             version: crate::update::current_version(),
-            feedback: Default::default(),
+            feedback: {
+                let mut f = crate::feedback::Feedback::default();
+                f.set_texts(i18n::current().feedback_texts());
+                f
+            },
             shots,
             live: None,
             wide_fonts: !timing,
@@ -241,6 +256,7 @@ impl App {
                 metrics: Some(s.metrics),
                 done: s.done,
                 listed: s.listed,
+                holding: s.holding.clone(),
             });
         }
         self.report.as_ref().map(|(record, totals)| View {
@@ -249,6 +265,7 @@ impl App {
             metrics: None,
             done: true,
             listed: true,
+            holding: None,
         })
     }
 
@@ -274,8 +291,17 @@ impl App {
             return;
         }
         self.wide_fonts = true;
-        theme::install_fonts(ctx, true);
+        theme::install_fonts(ctx, true, i18n::current());
         self.log_event("wide fonts loaded");
+    }
+
+    /// Switches the display language and remembers the choice.
+    fn set_language(&mut self, lang: Lang, ctx: &egui::Context) {
+        i18n::set_current(lang);
+        self.feedback.set_texts(lang.feedback_texts());
+        theme::install_fonts(ctx, self.wide_fonts, lang);
+        self.settings.language = Some(lang);
+        self.save();
     }
 
     // ------------------------------------------------------------ scenes
@@ -299,15 +325,16 @@ impl App {
                     metrics: Some(Metrics { cpu: 71.0, mem: 46.0, disk: 38.0 * 1_048_576.0, elapsed_ms: 23_000, eta_ms: Some(21_000) }),
                     done: false,
                     listed: true,
+                    holding: None,
                 });
                 self.tab = Tab::Items;
             }
             1 => {
-                self.fake = Some(View { record: demo_record(None), totals, metrics: None, done: true, listed: true });
+                self.fake = Some(View { record: demo_record(None), totals, metrics: None, done: true, listed: true, holding: None });
                 self.tab = Tab::Timeline;
             }
             2 => {
-                self.fake = Some(View { record: demo_record(None), totals, metrics: None, done: true, listed: true });
+                self.fake = Some(View { record: demo_record(None), totals, metrics: None, done: true, listed: true, holding: None });
                 self.tab = Tab::Cost;
             }
             _ => {
@@ -316,7 +343,7 @@ impl App {
                     self.settings.delayed.push(r.item.clone());
                 }
                 self.open_row = record.items.iter().find(|r| r.item.name == "Teams").map(|r| r.item.id.clone());
-                self.fake = Some(View { record, totals, metrics: None, done: true, listed: true });
+                self.fake = Some(View { record, totals, metrics: None, done: true, listed: true, holding: None });
                 self.tab = Tab::Items;
             }
         }
@@ -336,11 +363,11 @@ impl App {
                 } else {
                     let (found, ended) = monitor::end_item(&item);
                     let (text, tone) = if ended > 0 {
-                        (format!("Ended {}.", item.name), Tone::Success)
+                        (fill(t().ended, &[("name", &item.name)]), Tone::Success)
                     } else if found > 0 {
-                        (format!("Windows would not end {}. It may be running as administrator.", item.name), Tone::Error)
+                        (fill(t().wont_end, &[("name", &item.name)]), Tone::Error)
                     } else {
-                        (format!("{} is not running.", item.name), Tone::Neutral)
+                        (fill(t().not_running, &[("name", &item.name)]), Tone::Neutral)
                     };
                     self.say(ctx, text, tone);
                 }
@@ -352,35 +379,35 @@ impl App {
             }
             Action::TurnOff(item) => {
                 if crate::startup::set_enabled(&item, false) {
-                    self.say(ctx, format!("{} will not start at your next sign-in.", item.name), Tone::Success);
+                    self.say(ctx, fill(t().wont_start, &[("name", &item.name)]), Tone::Success);
                     self.settings.turned_off.retain(|i| i.id != item.id);
                     self.settings.turned_off.push(item);
                     self.save();
                 } else {
-                    self.say(ctx, format!("Could not turn off {}. Windows refused the change.", item.name), Tone::Error);
+                    self.say(ctx, fill(t().turn_off_failed, &[("name", &item.name)]), Tone::Error);
                 }
             }
             Action::Delay(item) => {
                 if crate::startup::set_enabled(&item, false) {
-                    self.say(ctx, format!("From your next sign-in, {} starts once the PC is ready.", item.name), Tone::Success);
+                    self.say(ctx, fill(t().held_ok, &[("name", &item.name)]), Tone::Success);
                     self.settings.delayed.retain(|i| i.id != item.id);
                     self.settings.delayed.push(item);
                     self.save();
                 } else {
-                    self.say(ctx, format!("Could not hold back {}. Windows refused the change.", item.name), Tone::Error);
+                    self.say(ctx, fill(t().hold_failed, &[("name", &item.name)]), Tone::Error);
                 }
             }
             Action::Undelay(item) => {
                 crate::startup::set_enabled(&item, true);
                 self.settings.delayed.retain(|i| i.id != item.id);
                 self.save();
-                self.say(ctx, format!("{} starts with Windows again.", item.name), Tone::Success);
+                self.say(ctx, fill(t().starts_again, &[("name", &item.name)]), Tone::Success);
             }
             Action::TurnOn(item) => {
                 crate::startup::set_enabled(&item, true);
                 self.settings.turned_off.retain(|i| i.id != item.id);
                 self.save();
-                self.say(ctx, format!("{} starts with Windows again.", item.name), Tone::Success);
+                self.say(ctx, fill(t().starts_again, &[("name", &item.name)]), Tone::Success);
             }
         }
     }
@@ -395,7 +422,7 @@ impl App {
                 autostart::set_standard(true);
             }
             self.settings.watch = true;
-            self.say(ctx, format!("{} will watch your next sign-in.", crate::brand::NAME), Tone::Success);
+            self.say(ctx, fill(t().will_watch, &[("app", crate::brand::NAME)]), Tone::Success);
         } else {
             if self.settings.early {
                 match autostart::disable_early() {
@@ -414,9 +441,9 @@ impl App {
                 crate::startup::set_enabled(&item, true);
             }
             let text = if n > 0 {
-                format!("Stopped watching. {n} held-back items start with Windows again.")
+                t().stopped_held.to_owned()
             } else {
-                "Stopped watching. Nothing runs at sign-in now.".to_owned()
+                t().stopped_plain.to_owned()
             };
             self.say(ctx, text, Tone::Neutral);
         }
@@ -437,9 +464,9 @@ impl App {
                 }
                 self.save();
                 let text = if on {
-                    format!("From your next sign-in, {} watches from the first second.", crate::brand::NAME)
+                    fill(t().early_on, &[("app", crate::brand::NAME)])
                 } else {
-                    format!("{} starts with your other apps again.", crate::brand::NAME)
+                    fill(t().early_off, &[("app", crate::brand::NAME)])
                 };
                 self.say(ctx, text, Tone::Success);
             }
@@ -454,17 +481,13 @@ impl App {
             Some(pause) => {
                 ui.horizontal(|ui| {
                     let left = history::fmt_secs(pause.until_ms.saturating_sub(now_ms).div_ceil(1000) * 1000);
-                    let what = match pause.items.len() {
-                        0 => "Pausing startup apps".to_owned(),
-                        1 => "1 app paused".to_owned(),
-                        n => format!("{n} apps paused"),
-                    };
+                    let what = paused_text(pause.items.len());
                     ui.label(RichText::new(what).font(theme::strong()).color(p.text));
-                    ui.label(RichText::new(format!("{left} left")).color(p.muted));
+                    ui.label(RichText::new(fill(t().time_left, &[("time", &left)])).color(p.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add(theme::secondary_button(p, "Resume now"))
-                            .on_hover_text("Let every paused app carry on starting.")
+                            .add(theme::secondary_button(p, t().resume_now))
+                            .on_hover_text(t().resume_hint)
                             .clicked()
                         {
                             self.send_pause(false);
@@ -475,16 +498,13 @@ impl App {
             None if !view.done => {
                 ui.horizontal(|ui| {
                     if ui
-                        .add(theme::secondary_button(p, "Pause the rest"))
-                        .on_hover_text(format!(
-                            "Freezes your startup apps for {} minutes so you can get on with work.                              Open one and it carries on at once. Windows and security software are never paused.",
-                            crate::pause::PAUSE_MS / 60_000
-                        ))
+                        .add(theme::secondary_button(p, t().pause_rest))
+                        .on_hover_text(fill(t().pause_hint, &[("n", &(crate::pause::PAUSE_MS / 60_000).to_string())]))
                         .clicked()
                     {
                         self.send_pause(true);
                     }
-                    ui.label(RichText::new("Enough already? Get to work first.").font(theme::small()).color(p.muted));
+                    ui.label(RichText::new(t().enough).font(theme::small()).color(p.muted));
                 });
             }
             None => {}
@@ -532,10 +552,10 @@ impl App {
             return;
         };
 
-        let labels: Vec<&str> = TABS.iter().map(|t| t.1).collect();
-        let selected = TABS.iter().position(|t| t.0 == self.tab).unwrap_or(0);
+        let labels: Vec<&str> = TABS.iter().map(|tab| tab_label(*tab)).collect();
+        let selected = TABS.iter().position(|tab| *tab == self.tab).unwrap_or(0);
         if let Some(i) = theme::segmented(ui, egui::Id::new("tabs"), &labels, selected, p) {
-            self.tab = TABS[i].0;
+            self.tab = TABS[i];
         }
         ui.add_space(4.0);
         let note_h = if self.note.is_some() { 36.0 } else { 0.0 };
@@ -573,7 +593,7 @@ impl App {
             }
         }
         if let Some(t) = tab {
-            self.tab = TABS[t].0;
+            self.tab = TABS[t];
             self.options = false;
         }
     }
@@ -598,7 +618,7 @@ impl App {
     }
 
     fn header_options(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let r = theme::icon_button(ui, Icon::Options, p).on_hover_text("Options");
+        let r = theme::icon_button(ui, Icon::Options, p).on_hover_text(t().options);
         if r.clicked() {
             self.options = !self.options;
         }
@@ -611,7 +631,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let label = if live { "Starting up for" } else { "Usable after" };
+                    let label = if live { t().starting_up_for } else { t().usable_after };
                     theme::section_label(ui, label, p);
                     let number = if live {
                         fmt_clock(view.metrics.map(|m| m.elapsed_ms).unwrap_or(0))
@@ -623,11 +643,11 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     self.header_options(ui, p);
                     if live {
-                        theme::live_pill(ui, "Starting up", Tone::Accent, true, p);
+                        theme::live_pill(ui, t().starting_up, Tone::Accent, true, p);
                     } else if self.live.is_some() || self.fake.is_some() {
-                        theme::live_pill(ui, "Ready", Tone::Success, false, p);
+                        theme::live_pill(ui, t().ready, Tone::Success, false, p);
                     } else {
-                        theme::tone_pill(ui, "Last sign-in", Tone::Neutral, p);
+                        theme::tone_pill(ui, t().last_signin, Tone::Neutral, p);
                     }
                 });
             });
@@ -637,16 +657,16 @@ impl App {
                 ui.add_space(6.0);
                 split_progress(ui, view, 92.0, 8.0, p);
                 ui.add_space(2.0);
-                ui.label(RichText::new(eta_text(m.eta_ms)).color(p.muted));
+                ui.label(RichText::new(eta_text(m.eta_ms, view.holding.as_deref())).color(p.muted));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let gap = 24.0;
                     let w = (ui.available_width() - gap * 2.0) / 3.0;
                     ui.spacing_mut().item_spacing.x = gap;
-                    theme::meter(ui, "CPU", &format!("{:.0}%", m.cpu), m.cpu / 100.0, w, p);
-                    theme::meter(ui, "Memory", &format!("{:.0}%", m.mem), m.mem / 100.0, w, p);
+                    theme::meter(ui, t().cpu, &format!("{:.0}%", m.cpu), m.cpu / 100.0, w, p);
+                    theme::meter(ui, t().memory, &format!("{:.0}%", m.mem), m.mem / 100.0, w, p);
                     let disk_mb = m.disk / 1_048_576.0;
-                    theme::meter(ui, "Disk", &format!("{}/s", history::fmt_bytes(m.disk as u64)), (disk_mb / 100.0) as f32, w, p);
+                    theme::meter(ui, t().disk, &format!("{}/s", history::fmt_bytes(m.disk as u64)), (disk_mb / 100.0) as f32, w, p);
                 });
                 ui.add_space(8.0);
                 self.pause_row(ui, view, p);
@@ -661,16 +681,13 @@ impl App {
                                 ui.label(RichText::new(text).font(theme::strong()).color(if tone == Tone::Neutral { p.text } else { fg }));
                             }
                             None => {
-                                ui.label(RichText::new("First watched sign-in").font(theme::strong()).color(p.text));
+                                ui.label(RichText::new(t().first_watched).font(theme::strong()).color(p.text));
                             }
                         }
                         ui.label(RichText::new(when_line(&view.record)).font(theme::small()).color(p.muted));
                         if let Some(at) = view.record.paused_ms {
                             ui.label(
-                                RichText::new(format!(
-                                    "You paused startup at {}, so this sign-in is left out of your usual time.",
-                                    fmt_clock(at)
-                                ))
+                                RichText::new(fill(t().paused_at, &[("time", &fmt_clock(at))]))
                                 .font(theme::small())
                                 .color(p.muted),
                             );
@@ -681,7 +698,7 @@ impl App {
                             let mut values = view.totals.clone();
                             values.push(view.record.usable_ms);
                             theme::boot_bars(ui, &values, history::median(&view.totals), vec2(150.0, 40.0), p)
-                                .on_hover_text("Your last sign-ins. The dashed line is your usual time.");
+                                .on_hover_text(t().boots_hint);
                         });
                     }
                 });
@@ -703,20 +720,16 @@ impl App {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("No sign-ins timed yet").font(theme::title()).color(p.text));
+                        ui.label(RichText::new(t().no_signins).font(theme::title()).color(p.text));
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| self.header_options(ui, p));
                     });
                     ui.label(
-                        RichText::new(
-                            "Next time you sign in, a small window shows what has started, what is still to come \
-                             and how long until the PC is usable. It closes itself when the PC is ready.",
-                        )
-                        .color(p.muted),
+                        RichText::new(t().no_signins_body).color(p.muted),
                     );
                     ui.add_space(6.0);
                     if self.settings.watch {
-                        theme::tone_pill(ui, "Watching from your next sign-in", Tone::Success, p);
-                    } else if ui.add(theme::primary_button(p, "Watch my next sign-in", true, 220.0)).clicked() {
+                        theme::tone_pill(ui, t().watching_next, Tone::Success, p);
+                    } else if ui.add(theme::primary_button(p, t().watch_next, true, 220.0)).clicked() {
                         self.set_watch(&ctx, true);
                     }
                 });
@@ -731,13 +744,13 @@ impl App {
             ui.set_width(ui.available_width());
             match items {
                 None => {
-                    theme::section_label(ui, "Set to start at sign-in", p);
+                    theme::section_label(ui, t().set_to_start, p);
                     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                     theme::progress_track(ui.painter(), bar, None, ui.input(|i| i.time), p);
                     ui.ctx().request_repaint();
                 }
                 Some(items) => {
-                    theme::section_label(ui, &format!("Set to start at sign-in · {}", items.len()), p);
+                    theme::section_label(ui, &format!("{} · {}", t().set_to_start, items.len()), p);
                     egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(height).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for item in items {
@@ -756,32 +769,28 @@ impl App {
         let ctx = ui.ctx().clone();
         theme::card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            theme::section_label(ui, "Before your next sign-in", p);
+            theme::section_label(ui, t().before_next, p);
             ui.add_space(2.0);
-            ui.label(RichText::new("Watch from the first second?").font(theme::title()).color(p.text));
+            ui.label(RichText::new(t().watch_first).font(theme::title()).color(p.text));
             ui.add_space(4.0);
             for text in [
-                format!("{} is set to open with your other startup apps, so it cannot watch anything that starts before it does. It works out those timings afterwards.", crate::brand::NAME),
-                "Start earlier opens it the moment you sign in. You see everything as it happens, and you can stop an app before it opens.".to_owned(),
-                if autostart::early_needs_admin() {
-                    "Windows will ask for administrator approval once. You can change this at any time in Options.".to_owned()
-                } else {
-                    "No administrator approval is needed. You can change this at any time in Options.".to_owned()
-                },
+                fill(t().early_why, &[("app", crate::brand::NAME)]),
+                t().early_how.to_owned(),
+                if autostart::early_needs_admin() { t().early_admin.to_owned() } else { t().early_noadmin.to_owned() },
             ] {
                 ui.add(egui::Label::new(RichText::new(text).font(theme::body()).color(p.muted)).wrap());
                 ui.add_space(4.0);
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(theme::primary_button(p, "Start earlier", true, 150.0)).clicked() {
+                if ui.add(theme::primary_button(p, t().start_earlier, true, 150.0)).clicked() {
                     self.set_early(&ctx, true);
                     // Approval refused: leave the question up with the reason.
                     if self.settings.early {
                         self.answer_early();
                     }
                 }
-                if ui.add(theme::secondary_button(p, "Not now")).clicked() {
+                if ui.add(theme::secondary_button(p, t().not_now)).clicked() {
                     self.answer_early();
                 }
             });
@@ -798,45 +807,39 @@ impl App {
         let ctx = ui.ctx().clone();
         theme::card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            theme::section_label(ui, "Options", p);
+            theme::section_label(ui, t().options, p);
             ui.add_space(2.0);
             let mut watch = self.settings.watch;
-            if theme::checkbox(ui, &mut watch, "Watch every sign-in").changed() {
+            if theme::checkbox(ui, &mut watch, t().watch_every).changed() {
                 self.set_watch(&ctx, watch);
             }
             let mut early = self.settings.early;
-            if theme::checkbox(ui, &mut early, "Start earlier").changed() {
+            if theme::checkbox(ui, &mut early, t().start_earlier).changed() {
                 self.set_early(&ctx, early);
             }
             // Indented under the checkbox label. A frame, not a horizontal
             // row: a row never wraps, and the text ran out of the card.
             egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
                 ui.add(egui::Label::new(
-                    RichText::new(if autostart::early_needs_admin() {
-                        "Watches from the first second of sign-in and can stop apps before they open. \
-                         Asks for administrator approval once, and again to turn it off."
-                    } else {
-                        "Watches from the first second of sign-in and can stop apps before they open."
-                    })
+                    RichText::new(if autostart::early_needs_admin() { t().early_hint_admin } else { t().early_hint })
                     .font(theme::small())
                     .color(p.muted),
                 ).wrap());
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(theme::secondary_button(p, "Done")).clicked() {
+                if ui.add(theme::secondary_button(p, t().done)).clicked() {
                     self.options = false;
                 }
                 if ui
-                    .add(theme::secondary_button(p, "Copy diagnostics"))
-                    .on_hover_text("Copies a text report for troubleshooting: settings, timings and your startup items. Nothing is sent anywhere.")
+                    .add(theme::secondary_button(p, t().copy_diag))
+                    .on_hover_text(t().copy_diag_hint)
                     .clicked()
                 {
                     let live = self.live.as_ref().map(|h| h.shared.lock().unwrap().record.clone());
                     let text = crate::diag::report(&self.version, &self.settings, live.as_ref());
-                    let lines = text.lines().count();
                     ctx.copy_text(text);
-                    self.say(&ctx, format!("Diagnostics copied ({lines} lines). Paste them where you need them."), Tone::Success);
+                    self.say(&ctx, t().diag_copied, Tone::Success);
                 }
             });
         });
@@ -846,7 +849,7 @@ impl App {
 
     fn items_tab(&mut self, ui: &mut egui::Ui, view: &View, p: Palette) {
         if !view.listed {
-            theme::section_label(ui, "Reading the startup list", p);
+            theme::section_label(ui, t().reading_list, p);
             return;
         }
         let mut apps: Vec<&ItemRecord> = view
@@ -856,7 +859,7 @@ impl App {
             .filter(|r| r.item.kind() != Kind::Service && r.status != Status::Delayed)
             .collect();
         apps.sort_by_key(|r| (r.start_ms.is_none(), r.start_ms, r.item.name.to_lowercase()));
-        theme::section_label(ui, &format!("Apps and tasks · {}", apps.len()), p);
+        theme::section_label(ui, &format!("{} · {}", t().apps_and_tasks, apps.len()), p);
         ui.spacing_mut().item_spacing.y = 2.0;
         let mode = Some((view.record.mode, view.record.watch_from_ms, !view.done));
         for r in apps {
@@ -867,7 +870,7 @@ impl App {
         if !services.is_empty() {
             ui.add_space(8.0);
             let before = services.iter().filter(|r| r.before_sign_in).count();
-            let label = format!("Windows services · {}, {} running before you signed in", services.len(), before);
+            let label = fill(t().services_head, &[("n", &services.len().to_string()), ("b", &before.to_string())]);
             if disclosure(ui, &label, self.show_services, p).clicked() {
                 self.show_services = !self.show_services;
             }
@@ -886,8 +889,8 @@ impl App {
     fn held_sections(&mut self, ui: &mut egui::Ui, p: Palette) {
         let ctx = ui.ctx().clone();
         for (title, list, held) in [
-            ("Held back until the PC is ready".to_owned(), self.settings.delayed.clone(), true),
-            (format!("Turned off by {}", crate::brand::NAME), self.settings.turned_off.clone(), false),
+            (t().held_title.to_owned(), self.settings.delayed.clone(), true),
+            (fill(t().turned_off_by, &[("app", crate::brand::NAME)]), self.settings.turned_off.clone(), false),
         ] {
             if list.is_empty() {
                 continue;
@@ -902,11 +905,11 @@ impl App {
                 let text_w = w - 48.0 - 170.0;
                 let name = theme::truncated(ui.painter(), &item.name, theme::strong(), p.text, text_w);
                 ui.painter().galley(pos2(rect.left() + 46.0, rect.top() + 7.0), name, p.text);
-                let sub = if held { "Starts once the PC is usable" } else { "Does not start at sign-in" };
+                let sub = if held { t().held_sub } else { t().off_sub };
                 let sub = theme::truncated(ui.painter(), sub, theme::small(), p.muted, text_w);
                 ui.painter().galley(pos2(rect.left() + 46.0, rect.top() + 27.0), sub, p.muted);
                 let button = Rect::from_min_size(pos2(rect.right() - 168.0, rect.center().y - 16.0), vec2(164.0, 32.0));
-                let label = if held { "Start at sign-in" } else { "Turn back on" };
+                let label = if held { t().start_at_signin } else { t().turn_back_on };
                 if ui.put(button, theme::secondary_button(p, label)).clicked() {
                     let a = if held { Action::Undelay(item.clone()) } else { Action::TurnOn(item.clone()) };
                     self.act(&ctx, a);
@@ -931,7 +934,7 @@ impl App {
             );
         }
         let paused = self.pause.as_ref().is_some_and(|x| x.items.contains(&r.item.id));
-        let (label, tone) = if paused { ("Paused", Tone::Accent) } else { status_label(r) };
+        let (label, tone) = if paused { (t().paused, Tone::Accent) } else { status_label(r) };
         let icon = match r.item.kind() {
             Kind::App => Icon::App,
             Kind::Task => Icon::Clock,
@@ -956,8 +959,12 @@ impl App {
         let own = r.item.is_self();
         // Services sit under their own heading: only tasks need the tag.
         let system = !own && r.item.kind() != Kind::Service && r.item.runs_as_system();
-        let tag = if own { "This app" } else { "System" };
-        let tag_w = if own || system { 70.0 } else { 0.0 };
+        let tag = if own { t().this_app } else { t().system };
+        let tag_w = if own || system {
+            ui.painter().layout_no_wrap(tag.to_owned(), theme::small(), p.muted).size().x + 14.0
+        } else {
+            0.0
+        };
         let name = theme::truncated(ui.painter(), &r.item.name, theme::strong(), p.text, text_w - tag_w);
         let name_w = name.size().x;
         ui.painter().galley(pos2(rect.left() + 46.0, rect.top() + 6.0), name, p.text);
@@ -1001,7 +1008,7 @@ impl App {
                     ui.label(RichText::new(detail).font(theme::small()).color(p.text));
                 }
                 if r.item.kind() == Kind::Service {
-                    ui.label(RichText::new("Services are shown read-only.").font(theme::small()).color(p.muted));
+                    ui.label(RichText::new(t().services_readonly).font(theme::small()).color(p.muted));
                     return;
                 }
                 if own {
@@ -1009,10 +1016,9 @@ impl App {
                     // would break it; the option does the job properly.
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "This is {} itself. To stop it opening at sign-in, turn off \
-                                 \"Watch every sign-in\" in Options.",
-                                crate::brand::NAME
+                            RichText::new(fill(
+                                t().is_itself,
+                                &[("app", crate::brand::NAME), ("a", t().watch_every), ("b", t().options)],
                             ))
                             .font(theme::small())
                             .color(p.muted),
@@ -1020,7 +1026,7 @@ impl App {
                         .wrap(),
                     );
                     ui.add_space(2.0);
-                    if ui.add(theme::secondary_button(p, "Open Options")).clicked() {
+                    if ui.add(theme::secondary_button(p, t().open_options)).clicked() {
                         self.options = true;
                     }
                     return;
@@ -1028,27 +1034,27 @@ impl App {
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
                     let running = matches!(r.status, Status::Starting | Status::Started) || !live;
-                    if r.item.exe.is_some() && running && ui.add(theme::secondary_button(p, "End it now")).clicked() {
+                    if r.item.exe.is_some() && running && ui.add(theme::secondary_button(p, t().end_now)).clicked() {
                         self.act(&ctx, Action::End(r.item.clone()));
                     }
                     if live && early && r.status == Status::Waiting && r.item.exe.is_some()
-                        && ui.add(theme::secondary_button(p, "End it when it starts")).clicked()
+                        && ui.add(theme::secondary_button(p, t().end_when_starts)).clicked()
                     {
                         self.act(&ctx, Action::EndWhenSeen(r.item.clone()));
                     }
                     if r.item.can_disable() {
-                        if ui.add(theme::secondary_button(p, "Start it once the PC is ready")).clicked() {
+                        if ui.add(theme::secondary_button(p, t().start_when_ready)).clicked() {
                             self.act(&ctx, Action::Delay(r.item.clone()));
                         }
-                        if ui.add(theme::secondary_button(p, "Turn off at sign-in")).clicked() {
+                        if ui.add(theme::secondary_button(p, t().turn_off_signin)).clicked() {
                             self.act(&ctx, Action::TurnOff(r.item.clone()));
                         }
                     }
                 });
                 if !r.item.can_disable() {
                     let why = match r.item.source {
-                        Source::Task { .. } => "Scheduled tasks can only be ended here.",
-                        _ => "This entry is set for all users, so it can only be ended here.",
+                        Source::Task { .. } => t().only_end_task,
+                        _ => t().only_end_all,
                     };
                     ui.label(RichText::new(why).font(theme::small()).color(p.muted));
                 }
@@ -1065,10 +1071,9 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::hover());
                 theme::paint_icon(ui.painter(), r.center(), Icon::Info, p.muted);
                 ui.label(
-                    RichText::new(format!(
-                        "{} opened {} after sign-in. Programs that ran and closed before then are missing.",
-                        crate::brand::NAME,
-                        history::fmt_secs(rec.watch_from_ms)
+                    RichText::new(fill(
+                        t().opened_after,
+                        &[("app", crate::brand::NAME), ("time", &history::fmt_secs(rec.watch_from_ms))],
                     ))
                     .font(theme::small())
                     .color(p.muted),
@@ -1076,7 +1081,7 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.add_space(26.0);
-                if theme::text_link(ui, "Start earlier to see them", p).clicked() {
+                if theme::text_link(ui, t().start_earlier_see, p).clicked() {
                     self.options = true;
                 }
             });
@@ -1103,17 +1108,13 @@ impl App {
             .collect();
         spans.sort_by_key(|s| s.start_ms);
         if spans.is_empty() {
-            theme::section_label(ui, "Nothing has started yet", p);
+            theme::section_label(ui, t().nothing_started, p);
             return;
         }
         let usable = view.done.then_some(rec.usable_ms);
         theme::timeline(ui, &spans, usable, now, p);
         ui.add_space(8.0);
-        let legend = if view.done {
-            "Bars run from start to settled. Paler bars were worked out afterwards. The dashed line is when the PC became usable."
-        } else {
-            "Bars run from start to settled. Orange bars are still busy."
-        };
+        let legend = if view.done { t().legend_done } else { t().legend_live };
         ui.label(RichText::new(legend).font(theme::small()).color(p.muted));
     }
 
@@ -1121,17 +1122,17 @@ impl App {
         let rec = &view.record;
         let top = history::costliest(rec, 4);
         if top.is_empty() {
-            theme::section_label(ui, "Nothing measured yet", p);
+            theme::section_label(ui, t().nothing_measured, p);
             return;
         }
         ui.spacing_mut().item_spacing.y = 4.0;
-        theme::section_label(ui, "Most processor time", p);
+        theme::section_label(ui, t().most_cpu, p);
         let max = top.first().map(|r| r.cpu_ms).unwrap_or(1).max(1);
         for r in &top {
             cost_row(
                 ui,
-                &format!("{} cost you {}", r.item.name, history::fmt_cpu(r.cpu_ms)),
-                &format!("{} read and written", history::fmt_bytes(r.io_bytes)),
+                &fill(t().cost_you, &[("name", &r.item.name), ("time", &history::fmt_cpu(r.cpu_ms))]),
+                &fill(t().read_written, &[("size", &history::fmt_bytes(r.io_bytes))]),
                 r.cpu_ms as f32 / max as f32,
                 Tone::Accent,
                 p,
@@ -1150,14 +1151,17 @@ impl App {
         slow.truncate(3);
         if !slow.is_empty() {
             ui.add_space(4.0);
-            theme::section_label(ui, "Slowest to settle", p);
+            theme::section_label(ui, t().slowest, p);
             let max = slow[0].1.max(1);
             for (r, d) in slow {
-                let est = if r.estimated { ", worked out afterwards" } else { "" };
+                let template = if r.estimated { t().from_to_est } else { t().from_to };
                 cost_row(
                     ui,
-                    &format!("{} took {}", r.item.name, history::fmt_secs(d)),
-                    &format!("from {} to {} after sign-in{est}", history::fmt_secs(r.start_ms.unwrap_or(0)), history::fmt_secs(r.ready_ms.unwrap_or(0))),
+                    &fill(t().took, &[("name", &r.item.name), ("time", &history::fmt_secs(d))]),
+                    &fill(
+                        template,
+                        &[("a", &history::fmt_secs(r.start_ms.unwrap_or(0))), ("b", &history::fmt_secs(r.ready_ms.unwrap_or(0)))],
+                    ),
                     d as f32 / max as f32,
                     Tone::Warn,
                     p,
@@ -1170,9 +1174,9 @@ impl App {
         let p = theme::palette(ui.ctx());
         ui.horizontal(|ui| {
             let mut auto_update = self.settings.auto_update;
-            let label = egui::RichText::new("Automatically update").font(theme::small()).color(p.muted);
+            let label = egui::RichText::new(t().auto_update).font(theme::small()).color(p.muted);
             if theme::checkbox(ui, &mut auto_update, label)
-                .on_hover_text("Checks for new versions about once a day and installs them in the background.")
+                .on_hover_text(t().auto_update_hint)
                 .changed()
             {
                 self.settings.auto_update = auto_update;
@@ -1186,6 +1190,21 @@ impl App {
                 );
                 ui.add_space(8.0);
                 self.feedback.link(ui);
+                ui.add_space(8.0);
+                let mut chosen = i18n::current();
+                egui::ComboBox::from_id_salt("language")
+                    .selected_text(RichText::new(chosen.name()).font(theme::small()))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for lang in Lang::ALL {
+                            ui.selectable_value(&mut chosen, lang, lang.name());
+                        }
+                    })
+                    .response
+                    .on_hover_text(t().language);
+                if chosen != i18n::current() {
+                    self.set_language(chosen, ui.ctx());
+                }
             });
         });
     }
@@ -1223,18 +1242,18 @@ fn disclosure(ui: &mut egui::Ui, text: &str, open: bool, p: Palette) -> egui::Re
 /// Windows or administrator: a label `label_w` wide, a bar, and the count.
 fn split_progress(ui: &mut egui::Ui, view: &View, label_w: f32, bar_h: f32, p: Palette) {
     if !view.listed {
-        ui.label(RichText::new("Reading the startup list").font(theme::strong()).color(p.text));
+        ui.label(RichText::new(t().reading_list).font(theme::strong()).color(p.text));
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), bar_h), Sense::hover());
         theme::progress_track(ui.painter(), bar, None, ui.input(|i| i.time), p);
         return;
     }
     let (yours, system) = view.record.progress_split();
     let rows = [
-        ("Your apps", yours, "Startup apps and tasks that run as you: the ones you can pause or turn off."),
-        ("System", system, "Services, and tasks that run as Windows or with administrator rights."),
+        (t().your_apps, yours, t().your_apps_hint),
+        (t().system, system, t().system_hint),
     ];
     for (label, (done, total), about) in rows {
-        let count = format!("{done} of {total}");
+        let count = fill(t().of, &[("a", &done.to_string()), ("b", &total.to_string())]);
         ui.horizontal(|ui| {
             let (r, resp) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
             ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, theme::strong(), p.text);
@@ -1256,42 +1275,42 @@ fn split_progress(ui: &mut egui::Ui, view: &View, label_w: f32, bar_h: f32, p: P
 /// Pill text and tone for a status.
 fn status_label(r: &ItemRecord) -> (&'static str, Tone) {
     match r.status {
-        Status::Waiting => ("Waiting", Tone::Neutral),
-        Status::Starting => ("Starting", Tone::Accent),
-        Status::Started if r.before_sign_in => ("Running", Tone::Neutral),
-        Status::Started => ("Started", Tone::Success),
-        Status::Exited if r.item.kind() == Kind::Service => ("Not running", Tone::Neutral),
-        Status::Exited => ("Ran and closed", Tone::Neutral),
-        Status::NotSeen => ("Not seen", Tone::Warn),
-        Status::Ended => ("Ended", Tone::Error),
-        Status::Delayed => ("Held back", Tone::Accent),
+        Status::Waiting => (t().st_waiting, Tone::Neutral),
+        Status::Starting => (t().st_starting, Tone::Accent),
+        Status::Started if r.before_sign_in => (t().st_running, Tone::Neutral),
+        Status::Started => (t().st_started, Tone::Success),
+        Status::Exited if r.item.kind() == Kind::Service => (t().st_not_running, Tone::Neutral),
+        Status::Exited => (t().st_ran_closed, Tone::Neutral),
+        Status::NotSeen => (t().st_not_seen, Tone::Warn),
+        Status::Ended => (t().st_ended, Tone::Error),
+        Status::Delayed => (t().st_held, Tone::Accent),
     }
 }
 
 /// The detail line under an item's name.
 fn describe(r: &ItemRecord, mode: Mode, watch_from_ms: u64, live: bool) -> String {
     let at = |ms: Option<u64>| history::fmt_secs(ms.unwrap_or(0));
-    let cost = if r.cpu_ms > 0 { format!(" · {} CPU", history::fmt_cpu(r.cpu_ms)) } else { String::new() };
+    let cost = if r.cpu_ms > 0 { fill(t().d_cpu, &[("c", &history::fmt_cpu(r.cpu_ms))]) } else { String::new() };
+    let start = at(r.start_ms);
+    let with = |template: &str, b: &str| fill(template, &[("a", &start), ("b", b), ("cost", &cost)]);
     match r.status {
-        Status::Waiting if r.item.kind() == Kind::Service => "Delayed start, not running yet".to_owned(),
-        Status::Waiting => "Waiting · configured, no process seen yet".to_owned(),
-        Status::Starting => format!("Started at {} · still busy{cost}", at(r.start_ms)),
-        Status::Started if r.before_sign_in => "Running before you signed in".to_owned(),
+        Status::Waiting if r.item.kind() == Kind::Service => t().d_svc_waiting.to_owned(),
+        Status::Waiting => t().d_waiting.to_owned(),
+        Status::Starting => with(t().d_starting, ""),
+        Status::Started if r.before_sign_in => t().d_running_before.to_owned(),
         Status::Started => match (r.ready_ms, r.estimated) {
-            (Some(ready), false) if ready > r.start_ms.unwrap_or(0) => {
-                format!("Started at {} · settled at {}{cost}", at(r.start_ms), history::fmt_secs(ready))
-            }
-            _ => format!("Started at {}{cost}", at(r.start_ms)),
+            (Some(ready), false) if ready > r.start_ms.unwrap_or(0) => with(t().d_started_settled, &history::fmt_secs(ready)),
+            _ => with(t().d_started, ""),
         },
-        Status::Exited if r.item.kind() == Kind::Service => "Set to start automatically, not running".to_owned(),
-        Status::Exited => format!("Ran at {} and closed{cost}", at(r.start_ms)),
+        Status::Exited if r.item.kind() == Kind::Service => t().d_svc_exited.to_owned(),
+        Status::Exited => with(t().d_ran, ""),
         Status::NotSeen if mode == Mode::Standard && watch_from_ms > 2_000 => {
-            format!("Not seen. It may have run and closed before {} opened", crate::brand::NAME)
+            fill(t().d_not_seen_late, &[("app", crate::brand::NAME)])
         }
-        Status::NotSeen if live => "Not seen yet, no longer waited for".to_owned(),
-        Status::NotSeen => "Did not start before the PC was ready".to_owned(),
-        Status::Ended => format!("Ended from {}", crate::brand::NAME),
-        Status::Delayed => "Held back until the PC is ready".to_owned(),
+        Status::NotSeen if live => t().d_not_seen_live.to_owned(),
+        Status::NotSeen => t().d_not_seen.to_owned(),
+        Status::Ended => fill(t().d_ended, &[("app", crate::brand::NAME)]),
+        Status::Delayed => t().held_title.to_owned(),
     }
 }
 
@@ -1301,20 +1320,35 @@ pub(crate) fn comparison(current_ms: u64, totals: &[u64]) -> Option<(String, Ton
     let usual = history::fmt_secs(history::median(totals)?);
     let d = history::fmt_secs(diff.unsigned_abs());
     Some(if diff.unsigned_abs() < 1_500 {
-        (format!("About your usual {usual}"), Tone::Neutral)
+        (fill(t().cmp_usual, &[("b", &usual)]), Tone::Neutral)
     } else if diff > 0 {
-        (format!("{d} slower than your usual {usual}"), Tone::Warn)
+        (fill(t().cmp_slower, &[("a", &d), ("b", &usual)]), Tone::Warn)
     } else {
-        (format!("{d} faster than your usual {usual}"), Tone::Success)
+        (fill(t().cmp_faster, &[("a", &d), ("b", &usual)]), Tone::Success)
     })
 }
 
-pub(crate) fn eta_text(eta: Option<u64>) -> String {
-    match eta {
-        None => "No estimate on the first watched sign-in".to_owned(),
-        Some(ms) if ms < 3_000 => "Almost ready".to_owned(),
-        Some(ms) => format!("About {} left", history::fmt_secs(ms)),
+/// The line under the progress bars: how long is left, or, once that has
+/// run out, what is still being waited for.
+pub(crate) fn eta_text(eta: Option<u64>, holding: Option<&str>) -> String {
+    match (eta, holding) {
+        (Some(ms), _) if ms >= 3_000 => fill(t().eta_left, &[("a", &history::fmt_secs(ms))]),
+        (_, Some(what)) => what.to_owned(),
+        _ => eta_text_alone(eta),
     }
+}
+
+fn eta_text_alone(eta: Option<u64>) -> String {
+    match eta {
+        None => t().eta_none.to_owned(),
+        Some(ms) if ms < 3_000 => t().eta_almost.to_owned(),
+        Some(ms) => fill(t().eta_left, &[("a", &history::fmt_secs(ms))]),
+    }
+}
+
+/// "Apps paused: 3", or the line shown before any has been caught.
+pub(crate) fn paused_text(count: usize) -> String {
+    if count == 0 { t().pausing.to_owned() } else { fill(t().apps_paused, &[("n", &count.to_string())]) }
 }
 
 /// "0:32", "1:05".
@@ -1323,25 +1357,26 @@ pub(crate) fn fmt_clock(ms: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
 fn fmt_when(parts: (u16, u16, u16, u16, u16, u16)) -> String {
     let (_, month, day, dow, hour, minute) = parts;
-    format!(
-        "{} {} {} at {:02}:{:02}",
-        DAYS[(dow as usize) % 7],
-        day,
-        MONTHS[(month.clamp(1, 12) - 1) as usize],
-        hour,
-        minute
+    fill(
+        t().when_fmt,
+        &[
+            ("wd", t().days[(dow as usize) % 7]),
+            ("d", &day.to_string()),
+            ("mon", t().months[(month.clamp(1, 12) - 1) as usize]),
+            ("t", &format!("{hour:02}:{minute:02}")),
+        ],
     )
 }
 
 fn when_line(r: &BootRecord) -> String {
     let n = r.items.iter().filter(|i| i.item.kind() != Kind::Service && i.status != Status::Delayed).count();
-    let when = win::local_time(r.sign_in).map(|t| format!("Signed in {} · ", fmt_when(t))).unwrap_or_default();
-    format!("{when}{n} apps and tasks")
+    let count = fill(t().apps_count, &[("n", &n.to_string())]);
+    match win::local_time(r.sign_in) {
+        Some(when) => format!("{} · {count}", fill(t().signed_in, &[("a", &fmt_when(when))])),
+        None => count,
+    }
 }
 
 /// A made-up but believable boot for the Store screenshots. With `at`, the
@@ -1474,9 +1509,14 @@ mod tests {
 
     #[test]
     fn eta_never_guesses_on_the_first_boot() {
-        assert_eq!(eta_text(None), "No estimate on the first watched sign-in");
-        assert_eq!(eta_text(Some(1_000)), "Almost ready");
-        assert_eq!(eta_text(Some(21_000)), "About 21 s left");
+        assert_eq!(eta_text(None, None), "No estimate on the first watched sign-in");
+        assert_eq!(eta_text(Some(1_000), None), "Almost ready");
+        assert_eq!(eta_text(Some(21_000), None), "About 21 s left");
+        // Past the estimate, what is being waited for says more.
+        let hold = Some("Waiting for Ollama to settle");
+        assert_eq!(eta_text(Some(0), hold), "Waiting for Ollama to settle");
+        assert_eq!(eta_text(None, hold), "Waiting for Ollama to settle");
+        assert_eq!(eta_text(Some(21_000), hold), "About 21 s left");
     }
 
     #[test]

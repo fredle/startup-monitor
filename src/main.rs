@@ -13,6 +13,7 @@ mod autostart;
 mod brand;
 mod diag;
 mod history;
+mod i18n;
 mod live;
 mod monitor;
 mod overlay;
@@ -51,6 +52,12 @@ fn main() {
     if !args.iter().any(|a| a == "--shots") && !win::mutex_exists(brand::COLLECTOR_MUTEX) {
         pause::release_all();
     }
+
+    // The window, the overlay and the tray icon each run in their own process:
+    // every one picks the language here. `--lang <locale>` is for checking
+    // layouts (screenshots) without changing Windows' language.
+    let forced = args.windows(2).find(|a| a[0] == "--lang").map(|a| i18n::Lang::from_locale(&a[1]));
+    i18n::set_current(forced.or(settings::load().language).unwrap_or_else(i18n::Lang::system));
 
     if let Err(e) = app::run(args) {
         eprintln!("{e}");

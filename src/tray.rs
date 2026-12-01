@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::history;
+use crate::i18n::{fill, t};
 use crate::monitor::Handle;
 
 const CLASS: PCWSTR = crate::brand::TRAY_CLASS;
@@ -60,13 +61,16 @@ fn hwnd(value: isize) -> HWND {
 /// The tooltip: where the sign-in has got to.
 pub fn tip(listed: bool, done: bool, finished: bool, progress: (usize, usize), usable_ms: u64) -> String {
     if !listed {
-        format!("{}: reading the startup list", crate::brand::NAME)
+        fill(t().tip_reading, &[("app", crate::brand::NAME)])
     } else if !done {
-        format!("{}: {} of {} started", crate::brand::NAME, progress.0, progress.1)
+        fill(
+            t().tip_progress,
+            &[("app", crate::brand::NAME), ("a", &progress.0.to_string()), ("b", &progress.1.to_string())],
+        )
     } else if !finished {
-        format!("{}: usable after {}. Still watching for late apps", crate::brand::NAME, history::fmt_secs(usable_ms))
+        fill(t().tip_late, &[("app", crate::brand::NAME), ("time", &history::fmt_secs(usable_ms))])
     } else {
-        format!("{}: usable after {}", crate::brand::NAME, history::fmt_secs(usable_ms))
+        fill(t().tip_usable, &[("app", crate::brand::NAME), ("time", &history::fmt_secs(usable_ms))])
     }
 }
 
@@ -236,10 +240,12 @@ fn open(_window: HWND) {
 }
 
 fn menu(window: HWND) {
+    let open_label = crate::win::wide(&fill(t().menu_open, &[("app", crate::brand::NAME)]));
+    let quit_label = crate::win::wide(t().menu_quit);
     unsafe {
         let Ok(popup) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(popup, MF_STRING, MENU_OPEN, PCWSTR(crate::win::wide(&format!("Open {}", crate::brand::NAME)).as_ptr()));
-        let _ = AppendMenuW(popup, MF_STRING, MENU_QUIT, w!("Quit"));
+        let _ = AppendMenuW(popup, MF_STRING, MENU_OPEN, PCWSTR(open_label.as_ptr()));
+        let _ = AppendMenuW(popup, MF_STRING, MENU_QUIT, PCWSTR(quit_label.as_ptr()));
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         // Without this the menu does not close when the user clicks away.

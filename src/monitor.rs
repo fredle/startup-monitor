@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::history::{self, BootRecord, ItemRecord, Mode, Status};
+use crate::i18n::fill;
 use crate::startup::{Item, Kind, Source};
 use crate::win::{self, Proc};
 
@@ -33,6 +34,12 @@ const AFTER_USABLE_TICK_MS: u64 = 2_000;
 /// for this long after watching began any activity still corrects it. After
 /// that it stands like a measured one.
 const ESTIMATE_GRACE_MS: u64 = 5_000;
+/// What used this much in a second is named as keeping the PC busy: a
+/// quarter of a processor, or half the disk traffic that counts as busy.
+const HOLD_CPU_MS: u64 = 250;
+const HOLD_IO: u64 = QUIET_DISK as u64 / 2;
+/// Disk work comes in bursts, so a name stands this long after it was seen.
+const HOLD_KEEP_MS: u64 = 10_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Metrics {
@@ -65,6 +72,9 @@ pub struct Shared {
     pub events: Vec<String>,
     /// A "pause the rest" in progress.
     pub pause: Option<crate::pause::PauseView>,
+    /// What "usable" is waiting for once everything has started, such as
+    /// "Waiting for Ollama to settle".
+    pub holding: Option<String>,
 }
 
 pub enum Request {
@@ -109,6 +119,7 @@ pub fn spawn(mode: Mode, delayed: Vec<Item>, repaint: impl Fn() + Send + 'static
         frames: 0,
         events: Vec::new(),
         pause: None,
+        holding: None,
     }));
     let (tx, rx) = channel();
     let s = shared.clone();
@@ -121,15 +132,31 @@ pub fn spawn(mode: Mode, delayed: Vec<Item>, repaint: impl Fn() + Send + 'static
 /// hundred on the PC.
 pub struct ProcIndex<'a> {
     by_name: HashMap<&'a str, Vec<&'a Proc>>,
+    by_pid: HashMap<u32, &'a Proc>,
+    by_parent: HashMap<u32, Vec<&'a Proc>>,
 }
 
 impl<'a> ProcIndex<'a> {
     pub fn new(all: &'a [Proc]) -> Self {
         let mut by_name: HashMap<&str, Vec<&Proc>> = HashMap::with_capacity(all.len());
+        let mut by_pid = HashMap::with_capacity(all.len());
+        let mut by_parent: HashMap<u32, Vec<&Proc>> = HashMap::new();
         for p in all {
             by_name.entry(p.name.as_str()).or_default().push(p);
+            by_pid.insert(p.pid, p);
+            by_parent.entry(p.parent).or_default().push(p);
         }
-        Self { by_name }
+        Self { by_name, by_pid, by_parent }
+    }
+
+    /// The running process with this id and creation time.
+    pub fn get(&self, pid: u32, created: u64) -> Option<&'a Proc> {
+        self.by_pid.get(&pid).copied().filter(|p| p.created == created)
+    }
+
+    /// Processes started by the process with this id.
+    pub fn children(&self, pid: u32) -> impl Iterator<Item = &'a Proc> + '_ {
+        self.by_parent.get(&pid).into_iter().flatten().copied()
     }
 
     /// Processes that may belong to `exe`: those with its file name.
@@ -245,6 +272,96 @@ struct Track {
     frozen_at: u64,
     /// The user wanted it back during this pause: left alone until it ends.
     let_through: bool,
+    /// Every process that has been the item's, running or not: pid ->
+    /// creation time. What one of them starts is the item's too.
+    members: HashMap<u32, u64>,
+    /// Processes the item's own started, such as an updater or a helper,
+    /// as (pid, creation time). They count as the item: it is still busy
+    /// while they are, even after its own process has closed.
+    family: HashSet<(u32, u64)>,
+}
+
+/// Can what this program starts be counted as the item's? Not for the app
+/// itself, nor for a program whose business is starting other things.
+pub fn adopts(item: &Item) -> bool {
+    const LAUNCHERS: [&str; 6] = ["explorer.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "rundll32.exe"];
+    !item.is_self() && item.exe.as_deref().is_some_and(|exe| !LAUNCHERS.contains(&exe.rsplit('\\').next().unwrap_or(exe)))
+}
+
+/// Gives each item the processes its own have started since the last look:
+/// an app that hands over to an updater and closes is still starting. A
+/// process that is a startup item in its own right stays with that item.
+fn adopt(tracks: &mut [Track], procs: &ProcIndex, sign_in: u64, me: u32) {
+    for i in 0..tracks.len() {
+        if tracks[i].members.is_empty() || !adopts(&tracks[i].rec.item) {
+            continue;
+        }
+        let mut found: Vec<&Proc> = Vec::new();
+        let mut look: Vec<(u32, u64)> = tracks[i].members.iter().map(|(p, c)| (*p, *c)).collect();
+        while let Some((pid, created)) = look.pop() {
+            for p in procs.children(pid) {
+                let new = p.pid != me
+                    && p.created >= created.max(sign_in)
+                    && !tracks[i].members.contains_key(&p.pid)
+                    && !found.iter().any(|f| f.pid == p.pid);
+                if new && !tracks.iter().any(|t| t.rec.item.exe.as_deref().is_some_and(|exe| matches(exe, p))) {
+                    found.push(p);
+                    look.push((p.pid, p.created));
+                }
+            }
+        }
+        for p in found {
+            tracks[i].members.insert(p.pid, p.created);
+            tracks[i].family.insert((p.pid, p.created));
+        }
+    }
+}
+
+/// Who used the most in the last second, if it is enough to keep the PC
+/// busy: a startup item by its name, anything else by its file name.
+/// `last` holds every process's figures from the look before.
+fn busiest(procs: &[Proc], last: &mut HashMap<(u32, u64), (u64, u64)>, tracks: &[Track], me: u32) -> Option<String> {
+    let owner: HashMap<(u32, u64), usize> =
+        tracks.iter().enumerate().flat_map(|(i, t)| t.procs.keys().chain(t.family.iter()).map(move |k| (*k, i))).collect();
+    let mut used: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut now = HashMap::with_capacity(procs.len());
+    for p in procs {
+        let key = (p.pid, p.created);
+        now.insert(key, (p.cpu, p.io));
+        // First seen with figures already: not known to be this second's.
+        let Some(&(cpu, io)) = last.get(&key) else { continue };
+        if p.pid == me {
+            continue;
+        }
+        let name = owner.get(&key).map(|&i| tracks[i].rec.item.name.as_str()).unwrap_or(p.name.as_str());
+        let u = used.entry(name).or_default();
+        u.0 += p.cpu.saturating_sub(cpu) / 10_000;
+        u.1 += p.io.saturating_sub(io);
+    }
+    *last = now;
+    used.into_iter()
+        .map(|(name, (cpu_ms, io))| (name, hold_score(cpu_ms, io)))
+        .filter(|(_, score)| *score >= 1.0)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(name, _)| name.to_owned())
+}
+
+/// How busy a second's processor time and disk traffic are, where 1 is
+/// enough to be named.
+pub fn hold_score(cpu_ms: u64, io: u64) -> f64 {
+    cpu_ms as f64 / HOLD_CPU_MS as f64 + io as f64 / HOLD_IO as f64
+}
+
+/// The line shown once nothing is left to start but the PC is not usable
+/// yet: the startup items still busy, else whoever is using the PC.
+pub fn holding_text(starting: &[&str], all_done: bool, busy: Option<&str>) -> Option<String> {
+    match (starting, busy) {
+        ([one], _) => Some(fill(crate::i18n::t().wait_one, &[("name", one)])),
+        ([one, ..], _) => Some(fill(crate::i18n::t().wait_more, &[("name", one)])),
+        ([], _) if !all_done => None,
+        ([], Some(name)) => Some(fill(crate::i18n::t().wait_one, &[("name", name)])),
+        ([], None) => Some(crate::i18n::t().wait_pc.to_owned()),
+    }
 }
 
 /// Still to show up when the PC becomes usable?
@@ -354,6 +471,9 @@ fn run(mode: Mode, delayed: Vec<Item>, shared: Arc<Mutex<Shared>>, rx: Receiver<
     let mut late_started = 0;
     let mut first = true;
     let mut pause_until: Option<u64> = None;
+    let mut last_used: HashMap<(u32, u64), (u64, u64)> = HashMap::new();
+    let mut busy_with: Option<(String, u64)> = None;
+    let mut holding: Option<String> = None;
     let mut procs = procs;
 
     loop {
@@ -408,7 +528,7 @@ fn run(mode: Mode, delayed: Vec<Item>, shared: Arc<Mutex<Shared>>, rx: Receiver<
                         log.add(now_ms, format!("resume now: {n} processes"));
                         let mut s = shared.lock().unwrap();
                         s.pause = None;
-                        s.note = Some("Everything carries on starting.".to_owned());
+                        s.note = Some(crate::i18n::t().carries_on.to_owned());
                     }
                     continue;
                 }
@@ -418,15 +538,15 @@ fn run(mode: Mode, delayed: Vec<Item>, shared: Arc<Mutex<Shared>>, rx: Receiver<
                 let (found, ended) = end_item(&t.rec.item);
                 if ended > 0 {
                     t.rec.status = Status::Ended;
-                    format!("Ended {}.", t.rec.item.name)
+                    fill(crate::i18n::t().ended, &[("name", &t.rec.item.name)])
                 } else if found > 0 {
-                    format!("Windows would not end {}. It may be running as administrator.", t.rec.item.name)
+                    fill(crate::i18n::t().wont_end, &[("name", &t.rec.item.name)])
                 } else {
-                    format!("{} is not running.", t.rec.item.name)
+                    fill(crate::i18n::t().not_running, &[("name", &t.rec.item.name)])
                 }
             } else {
                 t.end_when_seen = true;
-                format!("{} will be ended as soon as it starts.", t.rec.item.name)
+                fill(crate::i18n::t().ended_when_seen, &[("name", &t.rec.item.name)])
             };
             shared.lock().unwrap().note = Some(note);
         }
@@ -436,14 +556,14 @@ fn run(mode: Mode, delayed: Vec<Item>, shared: Arc<Mutex<Shared>>, rx: Receiver<
                 pause_until = None;
                 let n = resume_all(&mut tracks);
                 log.add(now_ms, format!("pause over: {n} processes"));
-                shared.lock().unwrap().note = Some("The pause is over: everything carries on starting.".to_owned());
+                shared.lock().unwrap().note = Some(crate::i18n::t().pause_over.to_owned());
             } else {
                 let (back, refused) = pause_tick(&mut tracks, &ProcIndex::new(&procs), session, sign_in, me);
                 for name in &back {
                     log.add(now_ms, format!("let through {name}"));
                 }
                 if let Some(name) = back.last() {
-                    shared.lock().unwrap().note = Some(format!("{name} carries on: you opened it."));
+                    shared.lock().unwrap().note = Some(fill(crate::i18n::t().you_opened, &[("name", name)]));
                 }
                 if refused > 0 {
                     log.add(now_ms, format!("pause refused for {refused} processes"));
@@ -457,6 +577,9 @@ fn run(mode: Mode, delayed: Vec<Item>, shared: Arc<Mutex<Shared>>, rx: Receiver<
         }
 
         let index = ProcIndex::new(&procs);
+        if usable_ms.is_none() {
+            adopt(&mut tracks, &index, sign_in, me);
+        }
         for t in tracks.iter_mut() {
             // Once usable, the rest keep the figures they had at that moment.
             if usable_ms.is_none() || t.late {
@@ -473,6 +596,9 @@ fn run(mode: Mode, delayed: Vec<Item>, shared: Arc<Mutex<Shared>>, rx: Receiver<
         if usable_ms.is_none() {
             let quiet = cpu < QUIET_CPU && disk < QUIET_DISK;
             quiet_since = if quiet { quiet_since.or(Some(now_ms)) } else { None };
+            if let Some(name) = busiest(&procs, &mut last_used, &tracks, me) {
+                busy_with = Some((name, now_ms));
+            }
         }
         let (frames, events) = {
             let mut s = shared.lock().unwrap();
@@ -541,10 +667,19 @@ fn run(mode: Mode, delayed: Vec<Item>, shared: Arc<Mutex<Shared>>, rx: Receiver<
             .filter_map(|t| history::typical_start(&earlier, &t.rec.item.id))
             .collect();
         let usable = usable_at(all_done, quiet_since, now_ms);
+        let starting: Vec<&str> =
+            tracks.iter().filter(|t| t.rec.counts() && t.rec.status == Status::Starting).map(|t| t.rec.item.name.as_str()).collect();
+        let busy = busy_with.as_ref().filter(|(_, at)| now_ms.saturating_sub(*at) < HOLD_KEEP_MS).map(|(name, _)| name.as_str());
+        let hold = if usable.is_some() { None } else { holding_text(&starting, all_done, busy) };
+        if hold != holding {
+            log.add(now_ms, format!("hold  {}", hold.as_deref().unwrap_or("-")));
+            holding = hold;
+        }
 
         {
             let mut s = shared.lock().unwrap();
             s.listed = true;
+            s.holding = holding.clone();
             s.metrics = Metrics {
                 cpu,
                 mem,
@@ -722,9 +857,16 @@ fn update_track(
                     continue;
                 }
                 current.insert((p.pid, p.created), (p.cpu, p.io));
+                t.members.insert(p.pid, p.created);
                 let start = ms_after(p.created, sign_in);
                 if t.rec.start_ms.is_none_or(|s| start < s) {
                     t.rec.start_ms = Some(start);
+                }
+            }
+            // What its own processes started counts with them.
+            for &(pid, created) in &t.family {
+                if let Some(p) = procs.get(pid, created) {
+                    current.insert((pid, created), (p.cpu, p.io));
                 }
             }
             if t.rec.status == Status::Ended {
@@ -819,6 +961,8 @@ impl Track {
             frozen: HashSet::new(),
             frozen_at: 0,
             let_through: false,
+            members: HashMap::new(),
+            family: HashSet::new(),
         }
     }
 }
@@ -851,7 +995,7 @@ mod tests {
     use super::*;
 
     fn proc(name: &str, path: Option<&str>) -> Proc {
-        Proc { pid: 10, name: name.into(), path: path.map(Into::into), session: 1, created: 0, cpu: 0, io: 0 }
+        Proc { pid: 10, parent: 0, name: name.into(), path: path.map(Into::into), session: 1, created: 0, cpu: 0, io: 0 }
     }
 
     #[test]
@@ -889,6 +1033,90 @@ mod tests {
         assert!(matches(r"c:\apps\teams\teams.exe", &hidden));
         let py = proc("pythonw.exe", Some(r"c:\program files\windowsapps\python.3.12\pythonw.exe"));
         assert!(matches(r"c:\users\a\appdata\local\microsoft\windowsapps\pythonw.exe", &py));
+    }
+
+    fn track(name: &str, exe: &str) -> Track {
+        let item = Item {
+            id: format!("run:hkcu:{name}"),
+            name: name.to_owned(),
+            exe: Some(exe.to_owned()),
+            command: String::new(),
+            source: Source::Run { machine: false, wow32: false, once: false, value: name.to_owned() },
+            about: String::new(),
+            as_system: false,
+        };
+        Track::new(ItemRecord::new(item), 30_000)
+    }
+
+    fn running(pid: u32, parent: u32, path: &str, created: u64, cpu_ms: u64, io: u64) -> Proc {
+        let name = path.rsplit('\\').next().unwrap().to_owned();
+        Proc { pid, parent, name, path: Some(path.to_owned()), session: 1, created, cpu: cpu_ms * 10_000, io }
+    }
+
+    /// One look at the processes, as the collector takes it.
+    fn look(tracks: &mut [Track], procs: &[Proc], now_ms: u64) {
+        let index = ProcIndex::new(procs);
+        adopt(tracks, &index, 0, 1);
+        for t in tracks.iter_mut() {
+            update_track(t, &index, &[], &[], 1, 0, now_ms, false, 0);
+        }
+    }
+
+    #[test]
+    fn an_app_that_hands_over_to_its_updater_is_still_running() {
+        let app = r"c:\apps\ollama\ollama app.exe";
+        let setup = r"c:\temp\ollamasetup.exe";
+        let mut tracks = vec![track("Ollama", app), track("Tailscale", r"c:\apps\tailscale\tailscale-ipn.exe")];
+        look(&mut tracks, &[running(20, 5, app, 10, 100, 0)], 1_000);
+        // It starts its installer, which starts a helper of its own.
+        let both = [running(20, 5, app, 10, 200, 0), running(30, 20, setup, 20, 50, 0), running(31, 30, r"c:\temp\is-1.tmp", 30, 0, 0)];
+        look(&mut tracks, &both, 2_000);
+        assert_eq!(tracks[0].family.len(), 2);
+        // The app closes: the installer carries on as Ollama.
+        let left = [running(30, 20, setup, 20, 900, 500_000_000), running(31, 30, r"c:\temp\is-1.tmp", 30, 400, 0)];
+        look(&mut tracks, &left, 3_000);
+        assert_eq!(tracks[0].rec.status, Status::Starting);
+        assert_eq!(tracks[0].rec.cpu_ms, 200 + 900 + 400);
+        assert_eq!(tracks[0].rec.io_bytes, 500_000_000);
+        assert!(tracks[1].family.is_empty());
+        // And the installer is what keeps the PC busy, under the app's name.
+        let mut last = HashMap::new();
+        assert_eq!(busiest(&left, &mut last, &tracks, 1), None);
+        let later = [running(30, 20, setup, 20, 950, 530_000_000), running(40, 4, r"c:\windows\notepad.exe", 40, 5_000, 0)];
+        assert_eq!(busiest(&later, &mut last, &tracks, 1).as_deref(), Some("Ollama"));
+        // Everything gone: it ran and closed.
+        look(&mut tracks, &[], 9_000);
+        assert_eq!(tracks[0].rec.status, Status::Exited);
+    }
+
+    #[test]
+    fn another_startup_item_is_nobodys_child() {
+        let launcher = r"c:\apps\suite\launcher.exe";
+        let agent = r"c:\apps\suite\agent.exe";
+        let mut tracks = vec![track("Launcher", launcher), track("Agent", agent), track("Shell", r"c:\windows\explorer.exe")];
+        let procs = [
+            running(20, 5, launcher, 10, 0, 0),
+            running(21, 20, agent, 20, 0, 0),
+            running(50, 5, r"c:\windows\explorer.exe", 5, 0, 0),
+            running(51, 50, r"c:\apps\other\other.exe", 30, 0, 0),
+        ];
+        look(&mut tracks, &procs, 1_000);
+        look(&mut tracks, &procs, 2_000);
+        // The agent is its own item, and what the shell starts is not the shell's.
+        assert!(tracks.iter().all(|t| t.family.is_empty()));
+        assert_eq!(tracks[1].rec.status, Status::Starting);
+    }
+
+    #[test]
+    fn says_what_is_being_waited_for() {
+        assert_eq!(holding_text(&[], false, Some("Ollama")), None);
+        assert_eq!(holding_text(&["Lists"], false, None).as_deref(), Some("Waiting for Lists to settle"));
+        assert_eq!(holding_text(&["Lists", "Teams", "Ollama"], true, None).as_deref(), Some("Waiting for Lists and others to settle"));
+        assert_eq!(holding_text(&[], true, Some("Ollama")).as_deref(), Some("Waiting for Ollama to settle"));
+        assert_eq!(holding_text(&[], true, None).as_deref(), Some("Waiting for the PC to settle"));
+        // A quarter of a processor or half a busy disk is worth naming.
+        assert!(hold_score(250, 0) >= 1.0 && hold_score(0, 4 * 1_048_576) >= 1.0);
+        assert!(hold_score(100, 1_048_576) < 1.0);
     }
 
     #[test]

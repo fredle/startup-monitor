@@ -88,14 +88,14 @@ impl Item {
     /// Where Windows keeps it, for the details line.
     pub fn origin(&self) -> &'static str {
         match &self.source {
-            Source::Run { machine: false, once: false, .. } => "Startup app, this account",
-            Source::Run { machine: true, once: false, .. } => "Startup app, all users",
-            Source::Run { once: true, .. } => "Runs once at next sign-in",
-            Source::Folder { common: false, .. } => "Startup folder, this account",
-            Source::Folder { common: true, .. } => "Startup folder, all users",
-            Source::Task { .. } => "Scheduled task at sign-in",
-            Source::Service { delayed: true, .. } => "Service, delayed start",
-            Source::Service { delayed: false, .. } => "Service, automatic",
+            Source::Run { machine: false, once: false, .. } => crate::i18n::t().o_run_user,
+            Source::Run { machine: true, once: false, .. } => crate::i18n::t().o_run_all,
+            Source::Run { once: true, .. } => crate::i18n::t().o_run_once,
+            Source::Folder { common: false, .. } => crate::i18n::t().o_folder_user,
+            Source::Folder { common: true, .. } => crate::i18n::t().o_folder_all,
+            Source::Task { .. } => crate::i18n::t().o_task,
+            Source::Service { delayed: true, .. } => crate::i18n::t().o_svc_delayed,
+            Source::Service { delayed: false, .. } => crate::i18n::t().o_svc_auto,
         }
     }
 

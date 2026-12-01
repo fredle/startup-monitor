@@ -92,6 +92,8 @@ pub fn local_time(unix: u64) -> Option<(u16, u16, u16, u16, u16, u16)> {
 #[derive(Clone, Debug)]
 pub struct Proc {
     pub pid: u32,
+    /// The process that started it. That one may have closed since.
+    pub parent: u32,
     /// Lower-case file name, such as `teams.exe`.
     pub name: String,
     /// Lower-case full path, when Windows lets us read it.
@@ -151,7 +153,7 @@ struct SysProc {
     name: *const u16,
     _priority: i32,
     pid: usize,
-    _parent: usize,
+    parent: usize,
     _handles: u32,
     session: u32,
     _key: usize,
@@ -219,6 +221,7 @@ impl ProcessLister {
                     let path = self.paths.entry((pid, created)).or_insert_with(|| image_path(pid)).clone();
                     out.push(Proc {
                         pid,
+                        parent: e.parent as u32,
                         name,
                         path,
                         session: e.session,

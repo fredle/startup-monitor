@@ -33,6 +33,9 @@ pub struct Settings {
     /// Items turned off from the app, so they can be turned back on.
     #[serde(default)]
     pub turned_off: Vec<Item>,
+    /// Display language; `None` follows Windows.
+    #[serde(default)]
+    pub language: Option<crate::i18n::Lang>,
 }
 
 fn default_true() -> bool {
@@ -50,6 +53,7 @@ impl Default for Settings {
             asked_early: false,
             delayed: Vec::new(),
             turned_off: Vec::new(),
+            language: None,
         }
     }
 }

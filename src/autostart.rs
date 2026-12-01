@@ -137,8 +137,8 @@ pub fn enable_early() -> Result<(), String> {
             set_standard(false);
             Ok(())
         }
-        Some(_) => Err("Windows did not accept the sign-in task. Nothing was changed.".into()),
-        None => Err("Administrator approval was not given. Nothing was changed.".into()),
+        Some(_) => Err(crate::i18n::t().err_task_refused.into()),
+        None => Err(crate::i18n::t().err_no_admin.into()),
     }
 }
 
@@ -151,7 +151,7 @@ fn register_early(highest: bool, elevate: bool) -> Result<Option<u32>, String> {
     let xml = early_task_xml(&exe(), &user_name(), highest);
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(|c| c.to_le_bytes()));
-    std::fs::write(&path, bytes).map_err(|e| format!("Could not write the task file: {e}"))?;
+    std::fs::write(&path, bytes).map_err(|e| crate::i18n::fill(crate::i18n::t().err_write_task, &[("e", &e.to_string())]))?;
     let args = format!("/Create /TN \"{TASK_NAME}\" /XML \"{}\" /F", path.display());
     let code = win::shell_run("schtasks.exe", &args, elevate, true, true);
     let _ = std::fs::remove_file(&path);
@@ -170,7 +170,7 @@ pub fn disable_early() -> Result<(), String> {
             set_standard(true);
             Ok(())
         }
-        None => Err("Administrator approval was not given, so the sign-in task is still there.".into()),
+        None => Err(crate::i18n::t().err_no_admin_still.into()),
     }
 }
 

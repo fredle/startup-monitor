@@ -241,7 +241,9 @@ pub fn apply(ctx: &egui::Context) {
 /// egui's built-in fonts stay as the last fallback.
 /// `wide` adds the East Asian fallback fonts. They are about 45 MB on disk,
 /// so the sign-in overlay, which shows no item names, goes without them.
-pub fn install_fonts(ctx: &egui::Context, wide: bool) {
+/// `lang` adds its own East Asian font even without `wide`, so the interface
+/// is readable; its glyphs are shifted to share Segoe UI's baseline.
+pub fn install_fonts(ctx: &egui::Context, wide: bool, lang: crate::i18n::Lang) {
     let fonts_dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
         .join("Fonts");
     let mut fonts = egui::FontDefinitions::default();
@@ -271,8 +273,18 @@ pub fn install_fonts(ctx: &egui::Context, wide: bool) {
     if add(&mut fonts, "bahnschrift.ttf") {
         headline.insert(0, "bahnschrift.ttf".to_owned());
     }
+    for (file, shift) in lang.system_fonts() {
+        let Ok(bytes) = std::fs::read(fonts_dir.join(file)) else { continue };
+        let data = egui::FontData::from_owned(bytes).tweak(egui::FontTweak { y_offset_factor: *shift, ..Default::default() });
+        fonts.font_data.insert((*file).to_owned(), Arc::new(data));
+        regular.push((*file).to_owned());
+        strong.push((*file).to_owned());
+        headline.push((*file).to_owned());
+        fonts.families.entry(FontFamily::Monospace).or_default().push((*file).to_owned());
+        break;
+    }
     for file in ["YuGothR.ttc", "msyh.ttc", "malgun.ttf"] {
-        if wide && add(&mut fonts, file) {
+        if wide && !regular.iter().any(|f| f == file) && add(&mut fonts, file) {
             regular.push(file.to_owned());
             strong.push(file.to_owned());
             headline.push(file.to_owned());
