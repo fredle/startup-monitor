@@ -1172,43 +1172,63 @@ impl App {
 
     fn footer(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx());
-        ui.horizontal(|ui| {
-            let mut auto_update = self.settings.auto_update;
-            let label = egui::RichText::new(t().auto_update).font(theme::small()).color(p.muted);
-            if theme::checkbox(ui, &mut auto_update, label)
-                .on_hover_text(t().auto_update_hint)
-                .changed()
-            {
-                self.settings.auto_update = auto_update;
-                self.save();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(format!("v{}", self.version))
-                        .font(theme::small())
-                        .color(p.muted),
-                );
-                ui.add_space(8.0);
-                self.feedback.link(ui);
-                ui.add_space(8.0);
-                let mut chosen = i18n::current();
-                egui::ComboBox::from_id_salt("language")
-                    .selected_text(RichText::new(chosen.name()).font(theme::small()))
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        for lang in Lang::ALL {
-                            ui.selectable_value(&mut chosen, lang, lang.name());
-                        }
-                    })
-                    .response
-                    .on_hover_text(t().language);
-                if chosen != i18n::current() {
-                    self.set_language(chosen, ui.ctx());
-                }
+        // One row when it fits; otherwise the language picker, feedback link
+        // and version drop to a second row (long translations).
+        let width_of = |ui: &egui::Ui, text: &str| {
+            ui.painter().layout_no_wrap(text.to_owned(), theme::small(), p.muted).size().x
+        };
+        let needed = 28.0 + width_of(ui, t().auto_update) + 120.0 + 16.0 + width_of(ui, i18n::current().feedback_texts().link) + 60.0 + 40.0;
+        let two_rows = needed > ui.available_width();
+        if two_rows {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| self.footer_update(ui, p));
+                ui.horizontal(|ui| self.footer_right(ui, p));
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                self.footer_update(ui, p);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.footer_right(ui, p));
+            });
+        }
     }
-}
+
+    fn footer_update(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let mut auto_update = self.settings.auto_update;
+        let label = egui::RichText::new(t().auto_update).font(theme::small()).color(p.muted);
+        if theme::checkbox(ui, &mut auto_update, label)
+            .on_hover_text(t().auto_update_hint)
+            .changed()
+        {
+            self.settings.auto_update = auto_update;
+            self.save();
+        }
+    }
+
+    /// Version, feedback link and language picker, right to left.
+    fn footer_right(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.label(
+            egui::RichText::new(format!("v{}", self.version))
+                .font(theme::small())
+                .color(p.muted),
+        );
+        ui.add_space(8.0);
+        self.feedback.link(ui);
+        ui.add_space(8.0);
+        let mut chosen = i18n::current();
+        egui::ComboBox::from_id_salt("language")
+            .selected_text(RichText::new(chosen.name()).font(theme::small()))
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                for lang in Lang::ALL {
+                    ui.selectable_value(&mut chosen, lang, lang.name());
+                }
+            })
+            .response
+            .on_hover_text(t().language);
+        if chosen != i18n::current() {
+            self.set_language(chosen, ui.ctx());
+        }
+    }}
 
 /// A line of the cost list: what it cost on the left, a bar on the right,
 /// the detail under it.
@@ -1248,6 +1268,13 @@ fn split_progress(ui: &mut egui::Ui, view: &View, label_w: f32, bar_h: f32, p: P
         return;
     }
     let (yours, system) = view.record.progress_split();
+    // A long translation of the label widens its column rather than running
+    // into the bar (up to half the row).
+    let widest = [t().your_apps, t().system]
+        .iter()
+        .map(|l| ui.painter().layout_no_wrap((*l).to_owned(), theme::strong(), p.text).size().x)
+        .fold(0.0_f32, f32::max);
+    let label_w = label_w.max((widest + 10.0).min(ui.available_width() * 0.5));
     let rows = [
         (t().your_apps, yours, t().your_apps_hint),
         (t().system, system, t().system_hint),
