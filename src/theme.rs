@@ -765,7 +765,7 @@ pub fn timeline(ui: &mut egui::Ui, spans: &[Span], usable_ms: Option<u64>, now_m
     while (t as f32) <= span_ms {
         let x = x_of(t);
         painter.line_segment([pos2(x, plot.top() + axis_h - 4.0), pos2(x, plot.bottom())], Stroke::new(1.0, p.border));
-        let label = if t == 0 { "Sign-in".to_owned() } else { crate::history::fmt_secs(t) };
+        let label = if t == 0 { crate::i18n::t().axis_signin.to_owned() } else { crate::history::fmt_secs(t) };
         let g = truncated(&painter, &label, small(), p.muted, 80.0);
         let gx = if t == 0 { x } else { x - g.size().x / 2.0 };
         // Leave room for the "Usable" label at the dashed line.
@@ -795,7 +795,7 @@ pub fn timeline(ui: &mut egui::Ui, spans: &[Span], usable_ms: Option<u64>, now_m
     if let Some(u) = usable_ms {
         let x = x_of(u);
         dashed(&painter, pos2(x, plot.top() + axis_h - 4.0), pos2(x, plot.bottom()), Stroke::new(1.5, p.success));
-        let text = format!("Usable at {}", crate::history::fmt_secs(u));
+        let text = crate::i18n::fill(crate::i18n::t().usable_at, &[("time", &crate::history::fmt_secs(u))]);
         let g = truncated(&painter, &text, FontId::new(SMALL_SIZE, semibold()), p.success, 160.0);
         let gx = (x - g.size().x / 2.0).min(rect.right() - g.size().x);
         painter.galley(pos2(gx, plot.top()), g, p.success);

@@ -268,13 +268,18 @@ pub fn costliest(record: &BootRecord, n: usize) -> Vec<&ItemRecord> {
 /// "48 s", "1 min 05 s".
 pub fn fmt_secs(ms: u64) -> String {
     let s = (ms + 500) / 1000;
-    if s < 60 { format!("{s} s") } else { format!("{} min {:02} s", s / 60, s % 60) }
+    let tx = crate::i18n::t();
+    if s < 60 {
+        crate::i18n::fill(tx.dur_s, &[("s", &s.to_string())])
+    } else {
+        crate::i18n::fill(tx.dur_min_s, &[("m", &(s / 60).to_string()), ("s", &format!("{:02}", s % 60))])
+    }
 }
 
 /// "11.2 s" below a minute, whole seconds above.
 pub fn fmt_cpu(ms: u64) -> String {
     if ms < 10_000 {
-        format!("{:.1} s", ms as f64 / 1000.0)
+        crate::i18n::fill(crate::i18n::t().dur_s, &[("s", &format!("{:.1}", ms as f64 / 1000.0))])
     } else {
         fmt_secs(ms)
     }
