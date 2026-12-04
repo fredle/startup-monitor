@@ -41,6 +41,8 @@ use crate::theme::{self, Palette, Tone};
 const CLASS: PCWSTR = w!("OverlayWindow");
 /// The collector has news: redraw.
 const WM_REFRESH: u32 = WM_APP + 10;
+/// The tray icon was clicked after the overlay was closed: show it again.
+const WM_SHOW_AGAIN: u32 = WM_APP + 11;
 const HIDE_TIMER: usize = 1;
 /// Seconds "Ready" stays up before the overlay hides itself.
 const READY_LINGER_MS: u32 = 8_000;
@@ -82,6 +84,23 @@ pub fn refresh() {
         unsafe {
             let _ = PostMessageW(Some(HWND(window as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+/// Brings the overlay back after the user closed it (from the tray icon,
+/// another thread). False when there is none or it is already showing, so
+/// the click opens the full window instead.
+pub fn show_again() -> bool {
+    let window = WINDOW.load(Ordering::SeqCst);
+    if window == 0 {
+        return false;
+    }
+    let window = HWND(window as *mut _);
+    unsafe {
+        if IsWindowVisible(window).as_bool() {
+            return false;
+        }
+        PostMessageW(Some(window), WM_SHOW_AGAIN, WPARAM(0), LPARAM(0)).is_ok()
     }
 }
 
@@ -265,6 +284,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                 LRESULT(0)
             }
             WM_REFRESH => {
+                on_refresh(window);
+                LRESULT(0)
+            }
+            WM_SHOW_AGAIN => {
+                STATE.with_borrow_mut(|s| {
+                    if let Some(s) = s.as_mut() {
+                        s.dismissed = false;
+                    }
+                });
+                // Shows it once the startup list is read, as at first.
                 on_refresh(window);
                 LRESULT(0)
             }

@@ -150,6 +150,11 @@ unsafe extern "system" fn link_proc(window: HWND, message: u32, wparam: WPARAM, 
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// A collector's tray window exists, so `attach` can reach it.
+pub fn collector_running() -> bool {
+    collector().is_some()
+}
+
 fn collector() -> Option<HWND> {
     unsafe { FindWindowW(crate::brand::TRAY_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
 }

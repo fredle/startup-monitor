@@ -234,6 +234,17 @@ fn update(window: HWND, add: bool) {
     });
 }
 
+/// A click on the icon. While the sign-in is still starting up it brings
+/// back the overlay, if the user closed it; otherwise, and from the menu's
+/// Open, the full window, in a process of its own.
+fn click(window: HWND) {
+    let starting = STATE.with_borrow(|state| state.as_ref().is_some_and(|s| !s.handle.shared.lock().unwrap().done));
+    if starting && crate::overlay::show_again() {
+        return;
+    }
+    open(window);
+}
+
 /// Opens the full window, in a process of its own.
 fn open(_window: HWND) {
     crate::overlay::open_window(None);
@@ -272,7 +283,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     match message {
         WM_TRAY => {
             match lparam.0 as u32 & 0xffff {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => open(window),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => click(window),
                 WM_RBUTTONUP | WM_CONTEXTMENU => menu(window),
                 _ => {}
             }

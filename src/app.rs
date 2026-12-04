@@ -52,6 +52,9 @@ pub fn run(args: Vec<String>) -> eframe::Result<()> {
         }
         guard
     };
+    if !shots {
+        resume_watching();
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title(crate::brand::NAME)
         .with_icon(window_icon())
@@ -62,6 +65,31 @@ pub fn run(args: Vec<String>) -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(crate::brand::NAME, options, Box::new(move |cc| Ok(Box::new(App::new(&args, &cc.egui_ctx)))))
+}
+
+/// Opened by hand while this sign-in is still starting up, after the
+/// collector was quit: start it again, so the tray icon, the overlay and the
+/// live view come back, and give it a moment to appear for `live::attach`.
+fn resume_watching() {
+    let settings = crate::settings::load();
+    if !settings.watch || win::mutex_exists(crate::brand::COLLECTOR_MUTEX) || !monitor::startup_in_progress() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(autostart::COLLECT_ARG);
+    if settings.early {
+        cmd.arg(autostart::EARLY_ARG);
+    }
+    if cmd.spawn().is_err() {
+        return;
+    }
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if crate::live::collector_running() {
+            return;
+        }
+    }
 }
 
 /// Watches this sign-in: the collector, the tray icon and the overlay, with

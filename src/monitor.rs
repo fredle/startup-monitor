@@ -401,6 +401,22 @@ fn snapshot(tracks: &[Track], now_ms: u64, last: bool) -> Vec<ItemRecord> {
         .collect()
 }
 
+/// Is this sign-in's startup still worth a collector started now: early
+/// enough to time, and not already recorded? (A collector that was quit
+/// after "usable" saved the record; a new one would only replace measured
+/// times with guesses.)
+pub fn startup_in_progress() -> bool {
+    let session = win::current_session();
+    let mut lister = win::ProcessLister::default();
+    let procs = lister.list();
+    let sign_in = sign_in_time(&procs, session);
+    if sign_in == 0 || ms_after(win::now_ft(), sign_in) > LATE_MS {
+        return false;
+    }
+    let unix = win::ft_to_unix(sign_in);
+    !history::load().iter().any(|b| b.sign_in == unix)
+}
+
 fn ms_after(t: u64, sign_in: u64) -> u64 {
     t.saturating_sub(sign_in) / 10_000
 }
