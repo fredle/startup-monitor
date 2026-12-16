@@ -10,7 +10,6 @@ use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 /// The update feed: the release workflow copies each release here (R2, no
 /// egress charge). Apps older than this still read GitHub Releases.
-const FEED_URL: &str = "https://dl.highbough.org/startup-monitor/updates";
 const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 /// Must run before anything else in `main` - Velopack may terminate or
@@ -31,7 +30,7 @@ pub fn current_version() -> String {
 }
 
 fn manager() -> Result<UpdateManager, String> {
-    let source = HttpSource::new(FEED_URL);
+    let source = HttpSource::new(crate::brand::FEED_URL);
     UpdateManager::new(source, None, None).map_err(|e| e.to_string())
 }
 

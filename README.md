@@ -77,7 +77,7 @@ option off:
 - Process, service and startup information is read on your PC with Windows
   APIs and never leaves it.
 - The only network use is the update check: about once a day, if "Automatically
-  update" is on, Startup Monitor asks GitHub Releases for a newer version and
+  update" is on, Startup Monitor asks the Highbough download server (dl.highbough.org) for a newer version and
   downloads it.
 
 ## Building

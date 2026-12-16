@@ -21,3 +21,6 @@ pub const TASK_NAME: &str = r"\StartupMonitor\Early start";
 pub const COLLECTOR_MUTEX: &str = r"Local\StartupMonitorCollector";
 /// The tray icon's hidden window class.
 pub const TRAY_CLASS: PCWSTR = w!("StartupMonitorTrayWindow");
+
+/// The update feed on R2 (dl.highbough.org); the release workflow copies each release here.
+pub const FEED_URL: &str = "https://dl.highbough.org/startup-monitor/updates";
