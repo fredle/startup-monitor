@@ -14,8 +14,8 @@ Add-Type -AssemblyName System.Drawing
 
 # The tile's gradient, top-left to bottom-right: the app's accent, lighter to
 # deeper. Keep them close in hue; the mark on top is white.
-$TileTop    = [System.Drawing.Color]::FromArgb(255, 99, 102, 241)
-$TileBottom = [System.Drawing.Color]::FromArgb(255, 55, 48, 163)
+$TileTop    = [System.Drawing.Color]::FromArgb(255, 20, 34, 44)
+$TileBottom = [System.Drawing.Color]::FromArgb(255, 20, 34, 44)
 
 function New-RoundRect([single]$x, [single]$y, [single]$w, [single]$h, [single]$r) {
     $p = [System.Drawing.Drawing2D.GraphicsPath]::new()
@@ -33,31 +33,28 @@ function New-RoundRect([single]$x, [single]$y, [single]$w, [single]$h, [single]$
 # no thin lines, no more than three elements.
 #   $g      the Graphics to draw on (anti-aliased)
 #   $left, $top, $size   the square the mark must stay inside
-# Startup Monitor's mark: a speedometer gauge, the boot being timed.
-# Three shapes: a thick open dial with round ends, a needle and its hub.
+# Startup Monitor's mark: a boot waterfall. Four staggered bars (items starting
+# one after another, each a different colour) and a gold "usable" line at the end.
+# Flat dark tile, no gradient, no white glyph (owner veto P-020).
 function Draw-Mark($g, [single]$left, [single]$top, [single]$size) {
-    $white = [System.Drawing.Color]::White
-    $w = [single]($size * 0.14)
-    $pen = [System.Drawing.Pen]::new($white, $w)
-    $pen.StartCap = 'Round'
-    $pen.EndCap = 'Round'
-    $inset = $size * 0.08
-    $d = $size - 2 * $inset
-    # The dial: 240 degrees, open at the bottom, centred a little low.
-    $dialTop = $top + $inset + $size * 0.06
-    $g.DrawArc($pen, $left + $inset, $dialTop, $d, $d, 150, 240)
-    $cx = $left + $size / 2
-    $cy = $dialTop + $d / 2
-    # The needle, two thirds of the way round, pointing up and right.
-    $a = -40 * [math]::PI / 180
-    $len = $d * 0.36
-    $needle = [System.Drawing.Pen]::new($white, [single]($size * 0.11))
-    $needle.StartCap = 'Round'
-    $needle.EndCap = 'Round'
-    $g.DrawLine($needle, $cx, $cy, [single]($cx + [math]::Cos($a) * $len), [single]($cy + [math]::Sin($a) * $len))
-    $hub = $size * 0.19
-    $g.FillEllipse([System.Drawing.SolidBrush]::new($white), [single]($cx - $hub / 2), [single]($cy - $hub / 2), [single]$hub, [single]$hub)
-    $pen.Dispose(); $needle.Dispose()
+    $cols = @(
+        [System.Drawing.Color]::FromArgb(255, 242, 177, 59),
+        [System.Drawing.Color]::FromArgb(255, 94, 214, 190),
+        [System.Drawing.Color]::FromArgb(255, 255, 122, 89),
+        [System.Drawing.Color]::FromArgb(255, 130, 170, 255))
+    $starts = 0.00, 0.14, 0.30, 0.48
+    $ends   = 0.42, 0.62, 0.74, 0.88
+    $bh = $size * 0.15; $gap = $size * 0.083
+    $y0 = $top + ($size - (4 * $bh + 3 * $gap)) / 2
+    for ($i = 0; $i -lt 4; $i++) {
+        $x = $left + $size * $starts[$i]; $w = $size * ($ends[$i] - $starts[$i])
+        $y = $y0 + $i * ($bh + $gap)
+        $g.FillPath([System.Drawing.SolidBrush]::new($cols[$i]), (New-RoundRect ([single]$x) ([single]$y) ([single]$w) ([single]$bh) ([single]($bh / 2))))
+    }
+    $lw = $size * 0.07
+    $lx = $left + $size * 0.97 - $lw / 2
+    $g.FillPath([System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 243, 234, 216)),
+        (New-RoundRect ([single]$lx) ([single]($top + $size * 0.02)) ([single]$lw) ([single]($size * 0.96)) ([single]($lw / 2))))
 }
 
 # ------------------------------------------------------- Factory plumbing
